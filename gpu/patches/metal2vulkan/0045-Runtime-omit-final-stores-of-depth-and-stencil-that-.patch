@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 09:18:14 +0800
+Subject: [PATCH] Runtime: omit final stores of depth and stencil that Metal
+ discards
+
+A pass whose depth or stencil attachment has the DontCare store action
+leaves that attachment undefined once it ends. The runtime stored it
+anyway, so a tile-based GPU wrote every tile of it back to memory at the
+end of each pass.
+
+The uninterrupted-end variant that already omits the final store of
+cleared memoryless colour scratch now also omits the final store of a
+depth or stencil aspect whose store action is DontCare. The mask names
+the aspects with two bits above the colour slots, and an aspect the pass
+does not name keeps its store. A pass is eligible as before (one sample,
+one layer, no resolve, no planes, no visibility results) and still needs
+a colour attachment that is stored. A depth or stencil target with a
+stand-in or a resolve, and any late or unknown store action, keep every
+store. An interrupted encoder stores every segment as before, and a late
+set{Depth,Stencil}StoreAction keeps the stores, as set_color_store_action
+does.
+
+Applies only to devices that render through render pass objects (no
+VK_EXT_attachment_feedback_loop_layout); a dynamic-rendering device
+still stores. The commit that did the colour case is the one this
+extends.
+
+Not built or run: the pinned nightly could not be fetched where this was
+written. The two files parse with stable rustfmt. No test is added; the
+existing memoryless_stores test does not cover a depth attachment.
+
+Upstream-Status: Pending
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01REVuBba8Ki6p9VpZ2s9q6b
+---
+ .../src/render_encoder.rs                     | 14 ++++-
+ .../metal2vulkan-runtime/src/render_pass.rs   | 53 ++++++++++++++++---
+ 2 files changed, 58 insertions(+), 9 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 0fa0ca53867fc0c32ee4db26571bea80d1ce466a..d823cd95235a106e38aff2efdcf438610845c8f3 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2728,7 +2728,12 @@ impl RenderCommandEncoder {
+     ///
+     /// Err: as [`set_color_store_action`](Self::set_color_store_action).
+     pub fn set_depth_store_action(&mut self, action: StoreAction) -> Result<(), Error> {
+-        later_store(action, self.pass.depth.as_ref())
++        later_store(action, self.pass.depth.as_ref())?;
++        // Even a late override of a known action keeps the conservative store.
++        if let Some(deferred) = &mut self.deferred {
++            deferred.may_discard = false;
++        }
++        Ok(())
+     }
+ 
+     /// `setStencilStoreAction:`: the store action of the stencil attachment, as
+@@ -2736,7 +2741,12 @@ impl RenderCommandEncoder {
+     ///
+     /// Err: as [`set_color_store_action`](Self::set_color_store_action).
+     pub fn set_stencil_store_action(&mut self, action: StoreAction) -> Result<(), Error> {
+-        later_store(action, self.pass.stencil.as_ref())
++        later_store(action, self.pass.stencil.as_ref())?;
++        // Even a late override of a known action keeps the conservative store.
++        if let Some(deferred) = &mut self.deferred {
++            deferred.may_discard = false;
++        }
++        Ok(())
+     }
+ 
+     /// `memoryBarrierWithScope:afterStages:beforeStages:` and
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index e8865cd1fda672571cde61b1fcc39d2d1a19e708..4da9bae0f5d9a0df7cea87a6a7f751ab164dea1d 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -176,7 +176,9 @@ impl Shape {
+     }
+ 
+     /// Store operations do not participate in render pass compatibility. Colour slots may
+-    /// have holes, whereas attachment descriptions are packed.
++    /// have holes, whereas attachment descriptions are packed. Bits 0 to 7 of `mask` name
++    /// colour slots; [`DISCARD_DEPTH`] and [`DISCARD_STENCIL`] name the aspects of the one
++    /// depth and stencil attachment, whose other aspect keeps its store.
+     pub(crate) fn discarding(&self, mask: u32) -> Shape {
+         let mut shape = self.clone();
+         for (i, at) in self.colors.iter().enumerate() {
+@@ -184,6 +186,15 @@ impl Shape {
+                 shape.attachments[at as usize].store = vk::AttachmentStoreOp::DONT_CARE;
+             }
+         }
++        if let Some(at) = self.depth_stencil {
++            let a = &mut shape.attachments[at as usize];
++            if mask & DISCARD_DEPTH != 0 {
++                a.store = vk::AttachmentStoreOp::DONT_CARE;
++            }
++            if mask & DISCARD_STENCIL != 0 {
++                a.stencil_store = vk::AttachmentStoreOp::DONT_CARE;
++            }
++        }
+         shape
+     }
+ 
+@@ -729,17 +740,24 @@ impl Begun {
+     }
+ }
+ 
+-/// Only simple colour passes with a persistent output and cleared memoryless scratch.
++/// The mask bit of a depth attachment whose final store is omitted: the colour slots take bits
++/// 0 to 7 (`MAX_COLOR_ATTACHMENTS`).
++const DISCARD_DEPTH: u32 = 1 << 8;
++/// The mask bit of a stencil attachment whose final store is omitted.
++const DISCARD_STENCIL: u32 = 1 << 9;
++
++/// Only simple single-sample passes with a persistent colour output. Their final stores are
++/// omitted for cleared memoryless colour scratch and for a depth or stencil attachment whose
++/// store action is `DontCare`: Metal leaves such an attachment undefined once the pass ends, and
++/// a tile-based GPU then skips writing its tiles to memory.
+ /// Exclude visibility queries, late stores, internal copies, resolves and other planes. An
+-/// interrupted encoder must retain even the scratch contents until the resumed draws finish.
++/// interrupted encoder must retain even the scratch and the depth contents until the resumed
++/// draws finish.
+ fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> u32 {
+-    if pass.colors.len() < 2
+-        || pass.samples != vk::SampleCountFlags::TYPE_1
++    if pass.samples != vk::SampleCountFlags::TYPE_1
+         || pass.layers != 1
+         || pass.resolving
+         || !pass.planes.is_empty()
+-        || pass.depth.is_some()
+-        || pass.stencil.is_some()
+         || desc.visibility_result_buffer.is_some()
+     {
+         return 0;
+@@ -768,6 +786,27 @@ fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> u32 {
+             _ => return 0,
+         }
+     }
++    let aspects = [
++        (
++            &pass.depth,
++            desc.depth_attachment.store_action,
++            DISCARD_DEPTH,
++        ),
++        (
++            &pass.stencil,
++            desc.stencil_attachment.store_action,
++            DISCARD_STENCIL,
++        ),
++    ];
++    for (target, action, bit) in aspects {
++        let Some(t) = target else { continue };
++        if t.stand_in.is_some() || t.resolve.is_some() {
++            return 0;
++        }
++        if action == StoreAction::DontCare {
++            mask |= bit;
++        }
++    }
+     if stored {
+         mask
+     } else {
